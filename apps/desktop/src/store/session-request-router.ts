@@ -1,13 +1,68 @@
+import type { ProfileScope } from '@/hermes'
+import type { GatewayRequestOptions } from '@/store/gateway'
 import { requestGatewayForAgent, requestGatewayForProfile, retainGatewayForSessionTurn } from '@/store/gateway'
+import { retainGatewayForSessionTurnNow } from '@/store/gateway-turn-leases'
 
-export interface SessionProfileRoute {
+import { resetBackgroundPollingGuardAfterRebind } from './session-gone-latch'
+
+/**
+ * The ONE authoritative exact owner of a session: the registry connection whose
+ * socket minted (or resumed) the runtime, plus the Desktop profile that selects
+ * that route. `targetProfile` is the backend profile the route serves when it
+ * differs from the Desktop-side name (remote overrides); `mode` is informative.
+ *
+ * Captured ONCE at the new-chat intent / send linearization point
+ * (store/profile resolveNewChatOwnerRoute) and carried through session.create,
+ * the owner hint, the optimistic row, the runtime binding, the foreground hold
+ * and every later session-scoped RPC. Never re-derived from ambient state after
+ * an asynchronous activation: connection/profile EQUALITY is not enough — the
+ * runtime lives on one concrete WebSocket, and only this route names the
+ * registry entry that holds it.
+ */
+export interface SessionOwnerRoute {
   connectionId: string
   mode?: 'local' | 'remote'
   profile: string
   targetProfile?: string
 }
 
-export type SessionOwnerScope = undefined | null | string | SessionProfileRoute
+/** @deprecated Alias kept for existing imports; new code names SessionOwnerRoute. */
+export type SessionProfileRoute = SessionOwnerRoute
+
+export type SessionOwnerScope = undefined | null | string | SessionOwnerRoute
+
+/** REST scope for a session owner. Undefined when the owner is unknown. */
+export function profileScopeForSessionOwner(owner: SessionOwnerScope): ProfileScope {
+  if (!owner) {
+    return undefined
+  }
+
+  if (typeof owner === 'string') {
+    return owner
+  }
+
+  return {
+    connectionId: owner.connectionId,
+    profile: owner.targetProfile ?? owner.profile
+  }
+}
+
+/** Exact owner reconstructed from a CONNECTION-TAGGED session row (the
+ *  Electron unified-list splice tags foreign registry rows; an optimistic row
+ *  carries the create route's connection; mergeSessionPage carries the tag
+ *  across refreshes). A row without a connection tag yields undefined — a bare
+ *  profile is not an exact owner. */
+export function sessionOwnerRouteFromRow(
+  row: { connection_id?: null | string; profile?: null | string } | null | undefined
+): SessionOwnerRoute | undefined {
+  const connectionId = String(row?.connection_id ?? '').trim()
+
+  if (!connectionId) {
+    return undefined
+  }
+
+  return { connectionId, profile: String(row?.profile ?? '').trim() || 'default' }
+}
 
 // ── Session-scoped RPC routing (the #89206 class) ───────────────────────────
 // A session-scoped RPC (session.resume / session.activate / session.usage /
@@ -29,8 +84,54 @@ export type SessionOwnerScope = undefined | null | string | SessionProfileRoute
 
 const normKey = (profile: null | string | undefined): string => (profile ?? '').trim() || 'default'
 
-const isRoute = (owner: SessionOwnerScope): owner is SessionProfileRoute =>
+export const isSessionOwnerRoute = (owner: SessionOwnerScope): owner is SessionOwnerRoute =>
   Boolean(owner && typeof owner === 'object' && 'connectionId' in owner)
+
+const isRoute = isSessionOwnerRoute
+
+/** Extract an exact SessionOwnerRoute from a SessionOwnerScope. Legacy bare
+ *  profile strings return undefined so callers never coerce a profile-only
+ *  override into an explicit local registry route. */
+export function sessionOwnerRouteFromScope(owner: SessionOwnerScope | undefined): SessionOwnerRoute | undefined {
+  if (!isRoute(owner)) {
+    return undefined
+  }
+
+  const connectionId = owner.connectionId.trim()
+
+  return connectionId
+    ? {
+        ...owner,
+        connectionId,
+        profile: normKey(owner.targetProfile ?? owner.profile)
+      }
+    : undefined
+}
+
+/** True when a bound runtime owner positively matches an explicit target owner
+ *  route. Unknown or bare-profile owners never satisfy an explicit route. */
+export function sessionOwnerMatchesRoute(
+  bound: SessionOwnerScope | undefined,
+  target: SessionOwnerRoute | undefined
+): boolean {
+  if (!target) {
+    return true
+  }
+
+  const boundRoute = sessionOwnerRouteFromScope(bound)
+
+  if (!boundRoute) {
+    return false
+  }
+
+  const targetConnection = target.connectionId.trim() || 'local'
+  const targetProfile = normKey(target.targetProfile ?? target.profile)
+
+  return (
+    boundRoute.connectionId === targetConnection &&
+    normKey(boundRoute.targetProfile ?? boundRoute.profile) === targetProfile
+  )
+}
 
 function routeParams(route: SessionProfileRoute, params: Record<string, unknown>): Record<string, unknown> {
   if (!route.targetProfile || !Object.prototype.hasOwnProperty.call(params, 'profile')) {
@@ -71,13 +172,16 @@ async function withRoutedTurnLease<T>(
   const sessionId = promptSessionId(method, params)
 
   if (!sessionId) {
-    return request()
+    return requestWithRebindGuard(method, params, request)
   }
 
-  const release = await retainGatewayForSessionTurn(connectionId, profile, sessionId)
+  const release =
+    retainGatewayForSessionTurnNow(connectionId, profile, sessionId) ??
+    (await retainGatewayForSessionTurn(connectionId, profile, sessionId))
 
   try {
     const result = await request()
+    resetBackgroundPollingGuardAfterRebind(method, params, result)
 
     if (!turnKeepsRunning(result)) {
       release()
@@ -90,11 +194,24 @@ async function withRoutedTurnLease<T>(
   }
 }
 
+async function requestWithRebindGuard<T>(
+  method: string,
+  params: Record<string, unknown>,
+  request: () => Promise<T>
+): Promise<T> {
+  const result = await request()
+  resetBackgroundPollingGuardAfterRebind(method, params, result)
+
+  return result
+}
+
 /**
  * True when a session-scoped RPC must be pinned to `ownerProfile`'s own socket.
  *
  * A KNOWN owner (route or profile name) always needs its own socket: the
  * session belongs to that profile regardless of what the window is showing.
+ * A bare profile names the legacy profile door's pool socket in every
+ * topology (a pick on the primary / explicit `local` source dials it).
  * There is deliberately NO comparison against the active profile — "active" is
  * presentation state, never a routing authority. Only a null/empty owner (a
  * fresh draft with no session, or global chrome) routes ambient.
@@ -127,7 +244,8 @@ export function requestForSessionProfile<T>(
   method: string,
   params: Record<string, unknown> = {},
   timeoutMs?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  ...options: [Pick<GatewayRequestOptions, 'onServed'>?]
 ): Promise<T> {
   if (isRoute(ownerProfile)) {
     const connectionId = ownerProfile.connectionId.trim()
@@ -141,9 +259,9 @@ export function requestForSessionProfile<T>(
     const profile = normKey(ownerProfile.profile)
 
     return withRoutedTurnLease(connectionId, profile, method, routedParams, () =>
-      timeoutMs === undefined && signal === undefined
+      !options.length && timeoutMs === undefined && signal === undefined
         ? requestGatewayForAgent<T>(connectionId, profile, method, routedParams)
-        : requestGatewayForAgent<T>(connectionId, profile, method, routedParams, timeoutMs, signal)
+        : requestGatewayForAgent<T>(connectionId, profile, method, routedParams, timeoutMs, signal, ...options)
     )
   }
 
@@ -155,19 +273,19 @@ export function requestForSessionProfile<T>(
     // for a deadline (the plugin host bridge in contrib/wiring is the only one
     // that does).
     if (signal !== undefined) {
-      return ambientRequest<T>(method, params, timeoutMs, signal)
+      return requestWithRebindGuard(method, params, () => ambientRequest<T>(method, params, timeoutMs, signal))
     }
 
     if (timeoutMs !== undefined) {
-      return ambientRequest<T>(method, params, timeoutMs)
+      return requestWithRebindGuard(method, params, () => ambientRequest<T>(method, params, timeoutMs))
     }
 
-    return ambientRequest<T>(method, params)
+    return requestWithRebindGuard(method, params, () => ambientRequest<T>(method, params))
   }
 
   const profile = normKey(ownerProfile)
 
   return withRoutedTurnLease(null, profile, method, params, () =>
-    requestGatewayForProfile<T>(profile, method, params, timeoutMs, signal)
+    requestGatewayForProfile<T>(profile, method, params, timeoutMs, signal, ...options)
   )
 }

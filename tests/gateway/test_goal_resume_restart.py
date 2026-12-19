@@ -22,12 +22,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.platforms.base import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from hermes_cli import goals
-
-
+from hermes_cli.goals import manager as goals
 @pytest.fixture
 def hermes_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -36,7 +34,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     # get_hermes_home() prefers the context-local override over the env
     # var, so a set_hermes_home_override() leaked by ANY earlier test in
-    # this xdist worker would silently point the goals DB at a dead tmp
+    # this process would silently point the goals DB at a dead tmp
     # dir and make resume enqueue nothing (CI-only flake). Pin the
     # override to THIS home so the fixture is immune to leaks.
     from hermes_constants import (
@@ -46,6 +44,10 @@ def hermes_home(tmp_path, monkeypatch):
 
     token = set_hermes_home_override(str(home))
     goals._DB_CACHE.clear()
+    # Pre-warm the SessionDB cache from sync context so async GoalManager
+    # writes never race the bounded loop-thread bootstrap window on loaded
+    # CI runners (goal silently unpersisted; main run 33455779041).
+    goals._get_session_db()
     yield home
     try:
         reset_hermes_home_override(token)
@@ -59,7 +61,7 @@ def _exhaust_budget(session_id: str, goal_text: str = "ship the benchmark"):
     mgr = goals.GoalManager(session_id)
     mgr.set(goal_text, max_turns=1)
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("continue", "needs more steps", False, None, False),
     ):
         decision = mgr.evaluate_after_turn("worked a bit")
@@ -149,7 +151,6 @@ def _make_runner() -> tuple[GatewayRunner, _FakeAdapter]:
     runner.session_store = _FakeSessionStore()
     adapter = _FakeAdapter()
     runner.adapters = {Platform.DISCORD: adapter}
-    runner._queued_events = {}
     return runner, adapter
 
 
